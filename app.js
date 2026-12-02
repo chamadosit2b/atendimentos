@@ -1,5 +1,5 @@
 /* Sistema de Atendimentos — Field (site estático + Firebase) */
-import { api } from './firebase.js?v=20261126c';
+import { api } from './firebase.js?v=20261202';
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
@@ -210,7 +210,7 @@ let iniciado = false;
 // --------------------------------------------------------------- atualização automática
 // Cada versão publicada tem um número. O sistema confere o arquivo versao.json (sem cache)
 // ao abrir, a cada 5 minutos e quando a aba volta a ficar visível. Se mudou, recarrega sozinho.
-const VERSAO = '20261126c';
+const VERSAO = '20261202';
 let versaoNova = null;
 async function conferirVersao() {
   try {
@@ -325,8 +325,22 @@ async function docsDoMes(mes, completo) {
   return [...c.docs.values()].filter(foraDaLixeira);
 }
 const foraDaLixeira = d => !d.lixeira;
+// mesma ideia para a Agenda: lê todos os agendados uma vez; depois só o que mudou
+S.cacheAg = { docs: null, quando: 0 };
+async function agendados(completo) {
+  const c = S.cacheAg, inicio = Date.now();
+  if (completo || !c.docs) {
+    const l = await api.listarAgendados({ uid: null });
+    S.cacheAg = { docs: new Map(l.map(d => [d.id, d])), quando: inicio };
+  } else {
+    const alt = await api.listarAlteradosDesde(new Date(c.quando - MARGEM_RELOGIO));
+    alt.forEach(d => { if (d.status === 'AGENDADO') c.docs.set(d.id, d); else c.docs.delete(d.id); });
+    c.quando = inicio;
+  }
+  return [...S.cacheAg.docs.values()].filter(foraDaLixeira);
+}
 const doTecnico = (l, uid) => uid ? l.filter(x => x.uid === uid || (Array.isArray(x.uids) && x.uids.includes(uid))) : l;
-function esquecerNoCache(id) { if (S.cache.docs) S.cache.docs.delete(id); }
+function esquecerNoCache(id) { if (S.cache.docs) S.cache.docs.delete(id); if (S.cacheAg && S.cacheAg.docs) S.cacheAg.docs.delete(id); }
 
 // --------------------------------------------------------------- botão ↻ Atualizar
 // Dados: atualiza sozinho a cada 2 minutos e quando a aba volta a ficar visível (se nenhum formulário estiver aberto).
@@ -355,7 +369,7 @@ async function atualizarTela(manual) {
     const y = scrollY, main = $('main');
     if (r === 'atendimentos' && S.recarregar) await S.recarregar(manual);
     else if (r === 'painel') { if (manual) { await docsDoMes(S.mes, true); await telaPainel(main); } else if (await mudou('painel')) await telaPainel(main); }
-    else if (r === 'agenda') { if (manual || await mudou('agenda')) await telaAgenda(main); }
+    else if (r === 'agenda') { if (manual) { await agendados(true); await telaAgenda(main); } else if (await mudou('agenda')) await telaAgenda(main); }
     scrollTo(0, y); ligarAtu(); marcarHora();
     if (manual) toast('Informações atualizadas.');
   } catch (e) { if (manual) toast(e.message, true); }
@@ -364,7 +378,7 @@ async function atualizarTela(manual) {
 // no automático, só redesenha o Painel/Agenda se algo mudou (evita a tela piscar à toa)
 async function mudou(tela) {
   try {
-    const l = tela === 'painel' ? await docsDoMes(S.mes) : (await api.listarAgendados({ uid: null })).filter(foraDaLixeira);
+    const l = tela === 'painel' ? await docsDoMes(S.mes) : await agendados();
     const ass = assinatura(l), k = 'assin_' + tela, antes = S[k]; S[k] = ass; return antes !== ass;
   } catch { return false; }
 }
@@ -1054,7 +1068,7 @@ async function telaAgenda(main) {
     <div id="lista"><div class="empty">Carregando…</div></div>`;
   $('#novo').onclick = () => formAtendimento(null);
   $('#agTec').onchange = e => { S.agendaFiltro = e.target.value; telaAgenda(main); };
-  let lista; try { lista = (await api.listarAgendados({ uid: null })).filter(foraDaLixeira); S.assin_agenda = assinatura(lista); } catch (e) { return toast(e.message, true); }
+  let lista; try { lista = await agendados(); S.assin_agenda = assinatura(lista); } catch (e) { return toast(e.message, true); }
   if (S.agendaFiltro) lista = lista.filter(a => a.uid === S.agendaFiltro);
   lista.sort((a, b) => (a.agendamento || '9999').localeCompare(b.agendamento || '9999'));
   if (!lista.length) { $('#lista').innerHTML = `<div class="card"><div class="empty">Nenhum atendimento agendado${S.agendaFiltro ? ' para ' + (S.agendaFiltro === S.perfil.id ? 'você' : esc(nomeDe(S.agendaFiltro))) : ''} no momento.</div></div>`; return; }
