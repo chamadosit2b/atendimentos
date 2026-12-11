@@ -384,3 +384,18 @@ tr:hover .btn-copiar,.btn-copiar:focus-visible{opacity:.75}
 .btn-copiar:hover{opacity:1;background:var(--brand-soft)}
 @media (hover:none){.btn-copiar{opacity:.6}}
 #tab td.mono{user-select:text}
+
+/* backup */
+.bk-bloco{border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:12px}
+.bk-bloco h4{margin:0 0 6px;font-size:14.5px}
+.bk-bloco p{margin:0 0 8px;font-size:13.5px}
+.bk-resumo{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0}
+.bk-resumo div{background:var(--surface-2);border:1px solid var(--line-2);border-radius:8px;padding:8px;text-align:center}
+.bk-resumo b{display:block;font-size:20px}
+.bk-resumo span{font-size:12px;color:var(--ink-3)}
+.bk-det{margin:6px 0;font-size:13px}
+.bk-det ul{margin:6px 0 0;padding-left:18px}
+.bk-op{display:flex;gap:8px;align-items:flex-start;margin:10px 0;font-size:13.5px;cursor:pointer}
+.bk-op input{margin-top:3px}
+.aviso-bk{background:var(--brand-soft);border:1px solid #c9d6e8;border-radius:var(--radius);padding:10px 14px;margin-bottom:14px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:13.5px}
+.aviso-bk span{flex:1}

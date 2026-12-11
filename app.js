@@ -1,5 +1,5 @@
 /* Sistema de Atendimentos — Field (site estático + Firebase) */
-import { api } from './firebase.js?v=20261202';
+import { api } from './firebase.js?v=20261211';
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
@@ -46,7 +46,7 @@ const isAdmin = () => S.perfil && S.perfil.perfil === 'admin';
 // --------------------------------------------------------------- utilidades
 function mesAtual() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; }
 function hojeISO() { return agoraLocal().slice(0, 10); }
-function agoraLocal() { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); }
+function agoraLocal(base) { const d = base ? new Date(base) : new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); }
 function fmtDH(v) { if (!v) return ''; const [d, t] = v.split('T'); const [, m, dd] = d.split('-'); return `${dd}/${m} ${t || ''}`.trim(); }
 function fmtData(v) { if (!v) return ''; const [y, m, d] = v.slice(0, 10).split('-'); return `${d}/${m}/${y}`; }
 function duracao(ini, fim) {
@@ -210,7 +210,7 @@ let iniciado = false;
 // --------------------------------------------------------------- atualização automática
 // Cada versão publicada tem um número. O sistema confere o arquivo versao.json (sem cache)
 // ao abrir, a cada 5 minutos e quando a aba volta a ficar visível. Se mudou, recarrega sozinho.
-const VERSAO = '20261202';
+const VERSAO = '20261211';
 let versaoNova = null;
 async function conferirVersao() {
   try {
@@ -302,6 +302,126 @@ async function telaLixeira() {
   $$('input[data-lx]', ov).forEach(cb => cb.onchange = () => { cb.checked ? marc.add(cb.dataset.lx) : marc.delete(cb.dataset.lx); $('#lxTodos', ov).checked = marc.size === l.length; atualiza(); });
   $('#lxTodos', ov).onchange = e => { $$('input[data-lx]', ov).forEach(cb => { cb.checked = e.target.checked; cb.checked ? marc.add(cb.dataset.lx) : marc.delete(cb.dataset.lx); }); atualiza(); };
   atualiza();
+}
+
+// --------------------------------------------------------------- backup (só o líder)
+// Baixa um arquivo .json com TODOS os chamados (com idas, histórico, devoluções…), os usuários e as comarcas.
+// "Restaurar" lê esse arquivo e regrava os chamados que sumiram (ou volta todos ao estado do backup).
+const DIAS_AVISO_BACKUP = 7;
+const CHAVE_BACKUP = 'af_ultimo_backup';
+const ultimoBackup = () => { try { return localStorage.getItem(CHAVE_BACKUP) || ''; } catch { return ''; } };
+const diasDesdeBackup = () => { const u = ultimoBackup(); return u ? Math.floor((Date.now() - new Date(u).getTime()) / 86400000) : null; };
+// datas do Firebase (Timestamp) viram {"__ts": "..."} no arquivo, e voltam a ser datas na restauração
+const paraArquivo = v => v && typeof v.toDate === 'function' ? { __ts: v.toDate().toISOString() }
+  : v instanceof Date ? { __ts: v.toISOString() }
+  : Array.isArray(v) ? v.map(paraArquivo)
+  : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, paraArquivo(x)])) : v;
+const doArquivo = v => Array.isArray(v) ? v.map(doArquivo)
+  : v && typeof v === 'object' ? ('__ts' in v && Object.keys(v).length === 1 ? new Date(v.__ts) : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, doArquivo(x)]))) : v;
+// texto estável para comparar dois chamados (ignora as datas de controle)
+// data e hora completas para o backup: 11/12/2026 09:40
+const fmtBk = d => { const [x, t] = agoraLocal(d).split('T'); return `${x.split('-').reverse().join('/')} ${t}`; };
+const IGNORAR_CMP = ['id', 'criado_em', 'atualizado_em'];
+const estavel = v => Array.isArray(v) ? `[${v.map(estavel).join(',')}]`
+  : v && typeof v === 'object' ? `{${Object.keys(v).filter(k => !IGNORAR_CMP.includes(k)).sort().map(k => JSON.stringify(k) + ':' + estavel(v[k])).join(',')}}` : JSON.stringify(v ?? null);
+const fmtUltimoBackup = () => { const u = ultimoBackup(); if (!u) return 'nunca foi feito neste computador'; const d = diasDesdeBackup(); return `${fmtBk(u)} (${d === 0 ? 'hoje' : d === 1 ? 'ontem' : `há ${d} dias`})`; };
+
+async function baixarBackup() {
+  toast('Preparando o backup…');
+  const [atend, usuarios, comarcas] = await Promise.all([api.listarTodosAtendimentos(), api.listarUsuarios(), api.lerComarcas()]);
+  const agora = new Date();
+  const dados = {
+    sistema: 'Atendimento Field', tipo: 'backup', formato: 1, versao_sistema: VERSAO,
+    gerado_em: agora.toISOString(), gerado_por: S.perfil.nome,
+    totais: { atendimentos: atend.length, usuarios: usuarios.length, comarcas: (comarcas || []).length },
+    atendimentos: paraArquivo(atend), usuarios: paraArquivo(usuarios), comarcas: comarcas || [],
+  };
+  const nome = `backup-atendimentos-${agoraLocal(agora).slice(0, 16).replace('T', '-').replace(':', 'h')}.json`;
+  const url = URL.createObjectURL(new Blob([JSON.stringify(dados)], { type: 'application/json' }));
+  const a = Object.assign(document.createElement('a'), { href: url, download: nome });
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 5000);
+  try { localStorage.setItem(CHAVE_BACKUP, agora.toISOString()); } catch {}
+  return { nome, total: atend.length };
+}
+
+function telaBackup() {
+  const { ov, fechar } = modal('💾 Backup', `<div id="e"></div>
+    <div class="bk-bloco">
+      <h4>Fazer backup</h4>
+      <p>Baixa um arquivo com <b>todos os chamados</b> (com as idas, o histórico, as devoluções e os agendamentos), os usuários e as comarcas.</p>
+      <p class="hint">Último backup: <b id="bkUlt">${fmtUltimoBackup()}</b>. Guarde o arquivo numa pasta segura (ex.: OneDrive da empresa). <b>Nunca</b> coloque no GitHub: ele tem dados dos atendimentos e e-mails da equipe.</p>
+      <button class="btn primary" id="bkBaixar">⬇ Baixar backup agora</button>
+    </div>
+    <div class="bk-bloco">
+      <h4>Restaurar</h4>
+      <p>Use só se algo der errado (chamados sumiram ou foram estragados). Antes de gravar, o sistema mostra o que vai mudar.</p>
+      <button class="btn" id="bkRest">📂 Escolher arquivo de backup…</button>
+      <input type="file" id="bkArq" accept=".json,application/json" hidden>
+    </div>`, [{ t: 'Fechar', primary: true }], 'sm');
+  $('#bkBaixar', ov).onclick = async e => {
+    const b = e.currentTarget; b.disabled = true; b.textContent = 'Gerando…';
+    try { const r = await baixarBackup(); $('#bkUlt', ov).textContent = fmtUltimoBackup(); toast(`Backup baixado: ${r.total} chamado(s).`); avisoBackup(); }
+    catch (er) { erroBox($('#e', ov), er.message); }
+    b.disabled = false; b.textContent = '⬇ Baixar backup agora';
+  };
+  $('#bkRest', ov).onclick = () => $('#bkArq', ov).click();
+  $('#bkArq', ov).onchange = async ev => {
+    const f = ev.target.files[0]; ev.target.value = ''; if (!f) return;
+    let dados; try { dados = JSON.parse(await f.text()); } catch { return erroBox($('#e', ov), 'Esse arquivo não é um backup válido.'); }
+    if (!dados || dados.sistema !== 'Atendimento Field' || dados.tipo !== 'backup' || !Array.isArray(dados.atendimentos)) return erroBox($('#e', ov), 'Esse arquivo não é um backup do Atendimento Field.');
+    fechar(); restaurarBackup(dados);
+  };
+}
+
+async function restaurarBackup(dados) {
+  toast('Comparando o backup com o sistema…');
+  let atuais; try { atuais = await api.listarTodosAtendimentos(); } catch (e) { return toast(e.message, true); }
+  const mapa = new Map(atuais.map(a => [a.id, a]));
+  const doBackup = dados.atendimentos.filter(a => a && a.id);
+  const sumiram = doBackup.filter(a => !mapa.has(a.id));
+  const mudaram = doBackup.filter(a => mapa.has(a.id) && estavel(paraArquivo(mapa.get(a.id))) !== estavel(a));
+  const depois = atuais.filter(a => !doBackup.some(b => b.id === a.id)).length;
+  const quando = fmtBk(dados.gerado_em);
+  const lista = l => l.slice(0, 8).map(a => `<li><span class="mono">${esc(a.smax || '—')}</span> · ${esc(a.comarca || '')} · ${esc(nomeDe(a.uid, a.tecnico))}</li>`).join('') + (l.length > 8 ? `<li class="muted">… e mais ${l.length - 8}</li>` : '');
+  if (!sumiram.length && !mudaram.length) {
+    return modal('Restaurar backup', `<p>Backup de <b>${quando}</b> (${doBackup.length} chamados).</p><div class="err ok">Nada para restaurar: todos os chamados do backup estão no sistema, iguais.</div>`, [{ t: 'OK', primary: true }], 'sm');
+  }
+  modal('Restaurar backup', `<div id="e"></div>
+    <p>Backup de <b>${quando}</b>, feito por ${esc(dados.gerado_por || '—')} — ${doBackup.length} chamado(s).</p>
+    <div class="bk-resumo">
+      <div><b>${sumiram.length}</b><span>sumiram do sistema</span></div>
+      <div><b>${mudaram.length}</b><span>estão diferentes do backup</span></div>
+      <div><b>${depois}</b><span>foram criados depois (não mexe)</span></div>
+    </div>
+    ${sumiram.length ? `<details class="bk-det"><summary>Ver os que sumiram</summary><ul>${lista(sumiram)}</ul></details>` : ''}
+    ${mudaram.length ? `<details class="bk-det"><summary>Ver os que estão diferentes</summary><ul>${lista(mudaram)}</ul></details>` : ''}
+    <label class="bk-op"><input type="radio" name="bkModo" value="sumiram" ${sumiram.length ? 'checked' : 'disabled'}> <span><b>Recriar só os que sumiram</b> (${sumiram.length}) — recomendado</span></label>
+    <label class="bk-op"><input type="radio" name="bkModo" value="tudo" ${sumiram.length ? '' : 'checked'}> <span><b>Recriar os que sumiram e voltar os diferentes ao estado do backup</b> (${sumiram.length + mudaram.length})<br><small class="muted">Atenção: o que a equipe registrou nesses chamados depois de ${quando} será perdido.</small></span></label>
+    <label class="f" id="bkConfWrap"><span>Para confirmar, digite <b>RESTAURAR</b></span><input id="bkConf" autocomplete="off"></label>`,
+  [{ t: 'Cancelar' }, { t: 'Restaurar', primary: true, fn: async ov => {
+    const modo = $('input[name=bkModo]:checked', ov).value;
+    const itens = modo === 'tudo' ? [...sumiram, ...mudaram] : sumiram;
+    if (!itens.length) { erroBox($('#e', ov), 'Nada para restaurar nessa opção.'); return false; }
+    if (modo === 'tudo' && $('#bkConf', ov).value.trim().toUpperCase() !== 'RESTAURAR') { erroBox($('#e', ov), 'Digite RESTAURAR para confirmar.'); return false; }
+    try {
+      toast(`Restaurando ${itens.length} chamado(s)…`);
+      await api.gravarLote(itens.map(a => { const { id, criado_em, atualizado_em, ...resto } = doArquivo(a); return { id, dados: resto }; }));
+      S.cache.docs = null; if (S.cacheAg) S.cacheAg.docs = null;
+      toast(`${itens.length} chamado(s) restaurado(s).`); render(); return true;
+    } catch (e) { erroBox($('#e', ov), e.message); return false; }
+  } }], 'sm', ov => {
+    const ver = () => { $('#bkConfWrap', ov).style.display = $('input[name=bkModo]:checked', ov).value === 'tudo' ? '' : 'none'; };
+    $$('input[name=bkModo]', ov).forEach(r => r.onchange = ver); ver();
+  });
+}
+// lembrete na tela de Atendimentos do líder quando o último backup tem mais de 7 dias
+function avisoBackup() {
+  const el = $('#avisoBk'); if (!el) return;
+  const d = diasDesdeBackup();
+  if (d !== null && d < DIAS_AVISO_BACKUP) { el.innerHTML = ''; return; }
+  el.innerHTML = `<div class="aviso-bk">💾 <span>${d === null ? 'Nenhum backup feito neste computador ainda.' : `Último backup há <b>${d} dias</b>.`} Recomendado: um por semana.</span>
+    <button class="btn sm primary" id="avBkFazer">Fazer backup agora</button></div>`;
+  $('#avBkFazer').onclick = async e => { e.currentTarget.disabled = true; try { const r = await baixarBackup(); toast(`Backup baixado: ${r.total} chamado(s).`); } catch (er) { toast(er.message, true); } avisoBackup(); };
 }
 
 // --------------------------------------------------------------- cache dos chamados do mês
@@ -595,10 +715,12 @@ async function telaAtendimentos(main) {
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         ${botaoAtu()}
         ${admin ? '<button class="btn" id="btnLixeira" title="Chamados excluídos (dá para restaurar)">🗑 Lixeira</button>' : ''}
+        ${admin ? '<button class="btn" id="btnBackup" title="Baixar ou restaurar um backup de todos os chamados">💾 Backup</button>' : ''}
         <button class="btn" id="exp">Exportar Excel</button>
         <button class="btn primary" id="novo">+ Novo atendimento</button>
       </div></div>
     <div id="migr"></div>
+    ${admin ? '<div id="avisoBk"></div>' : ''}
     <div class="kpis" id="kpis"></div>
     <div class="toolbar">
       <input type="month" id="fMes" value="${S.mes}" aria-label="Mês">
@@ -612,6 +734,7 @@ async function telaAtendimentos(main) {
     <div class="card"><div class="tablewrap" id="tab"><div class="empty">Carregando…</div></div></div>`;
   $('#novo').onclick = () => formAtendimento(null);
   if (admin) $('#btnLixeira').onclick = () => telaLixeira();
+  if (admin) { $('#btnBackup').onclick = () => telaBackup(); avisoBackup(); }
   const sel = new Set();   // chamados marcados (só o líder)
   $('#exp').onclick = exportarExcel;
   $('#fMes').onchange = e => { if (e.target.value) { S.mes = e.target.value; S.filtros.dia = ''; render(); } };
