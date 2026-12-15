@@ -1,5 +1,5 @@
 /* Sistema de Atendimentos — Field (site estático + Firebase) */
-import { api } from './firebase.js?v=20261215';
+import { api } from './firebase.js?v=20261215b';
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
@@ -210,7 +210,7 @@ let iniciado = false;
 // --------------------------------------------------------------- atualização automática
 // Cada versão publicada tem um número. O sistema confere o arquivo versao.json (sem cache)
 // ao abrir, a cada 5 minutos e quando a aba volta a ficar visível. Se mudou, recarrega sozinho.
-const VERSAO = '20261215';
+const VERSAO = '20261215b';
 let versaoNova = null;
 async function conferirVersao() {
   try {
@@ -1802,9 +1802,12 @@ async function gravarImportacao(lidos, escolha) {
   }
   toast('Conferindo o que já existe…');
   const ids = [...new Set(itens.map(i => i.id))];
-  const [existentes, errados] = await Promise.all([api.idsExistentes(ids), api.idsExistentes([...antigos])]);
+  const [existentes, erradosTodos, lixeira] = await Promise.all([api.idsExistentes(ids), api.idsExistentes([...antigos]), api.listarLixeira()]);
+  // o que está na Lixeira (ex.: um mês desfeito) conta como não existente: importar de novo traz de volta
+  const naLixeira = new Set(lixeira.map(a => a.id));
+  const errados = new Set([...erradosTodos].filter(id => !naLixeira.has(id)));
   const unicosItens = [...new Map(itens.map(i => [i.id, i])).values()];
-  const novos = unicosItens.filter(i => !existentes.has(i.id));
+  const novos = unicosItens.filter(i => !existentes.has(i.id) || naLixeira.has(i.id));
   if (errados.size) await api.moverParaLixeira([...errados], S.perfil.nome, agoraLocal());
   for (let i = 0; i < novos.length; i += 400) { toast(`Gravando ${Math.min(i + 400, novos.length)} de ${novos.length}…`); await api.gravarLote(novos.slice(i, i + 400)); }
   S.cache.docs = null;
