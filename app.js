@@ -1,5 +1,5 @@
 /* Sistema de Atendimentos — Field (site estático + Firebase) */
-import { api } from './firebase.js?v=20261211';
+import { api } from './firebase.js?v=20261215';
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
@@ -210,7 +210,7 @@ let iniciado = false;
 // --------------------------------------------------------------- atualização automática
 // Cada versão publicada tem um número. O sistema confere o arquivo versao.json (sem cache)
 // ao abrir, a cada 5 minutos e quando a aba volta a ficar visível. Se mudou, recarrega sozinho.
-const VERSAO = '20261211';
+const VERSAO = '20261215';
 let versaoNova = null;
 async function conferirVersao() {
   try {
@@ -1591,7 +1591,7 @@ async function telaUsuarios(main) {
         <div id="comRes"></div>
       </div>
     </div>
-    <input type="file" id="arq" accept=".xlsx" hidden>`;
+    <input type="file" id="arq" accept=".xlsx" multiple hidden>`;
   $('#cop').onclick = async () => {
     const msg = `Acesse o sistema de atendimentos: ${link}\nClique em "Primeiro acesso? Criar conta", use seu e-mail da empresa e confirme pelo link que chega no Outlook. Depois me avise que eu libero seu acesso.`;
     try { await navigator.clipboard.writeText(msg); toast('Convite copiado. Cole no WhatsApp/Teams.'); } catch { prompt('Copie o convite:', msg); }
@@ -1696,38 +1696,121 @@ async function idImportacao(uid, at) {
 }
 function normNome(n) { return s(n).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z]/g, '').replace(/(.)\1+/g, '$1'); }
 
+// ---- importação da planilha antiga (um arquivo por dia: 03112026.xlsx)
+// Início/Término na planilha têm só a hora; o dia vem do nome do arquivo ou da célula B2 da aba PAINEL.
+const CHAVE_ABAS = 'af_imp_abas';
+const DIAS_SEMANA = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado'];
+const abasLembradas = () => { try { return JSON.parse(localStorage.getItem(CHAVE_ABAS) || '{}'); } catch { return {}; } };
+function dataDoNome(nome) {
+  const m = s(nome).match(/(\d{2})[.\-_]?(\d{2})[.\-_]?(20\d{2})/); if (!m) return '';
+  const [, d, mm, a] = m, iso = `${a}-${mm}-${d}`, dt = new Date(iso + 'T12:00');
+  return !isNaN(dt) && dt.getDate() === +d && dt.getMonth() + 1 === +mm ? iso : '';
+}
+function dataDoPainel(wb) {
+  const aba = wb.SheetNames.find(n => /painel/i.test(n)); const c = aba && wb.Sheets[aba].B2;
+  const v = c ? normDataHora(c.v) : ''; return v ? v.slice(0, 10) : '';
+}
+// hora da planilha (fração do dia, "09:15" ou data e hora completas) + o dia do arquivo
+function comDia(v, dia) {
+  if (v === undefined || v === null || v === '') return '';
+  const p = n => String(n).padStart(2, '0');
+  if (typeof v === 'number' && v >= 0 && v < 1) { const m = Math.round(v * 1440) % 1440; return `${dia}T${p(Math.floor(m / 60))}:${p(m % 60)}`; }
+  const h = s(v).match(/^(\d{1,2}):(\d{2})/); if (h) return `${dia}T${p(h[1])}:${h[2]}`;
+  return normDataHora(v);
+}
+function candidatosAba(aba) {
+  const ativos = S.usuarios.filter(x => !x.desligado);
+  const ex = ativos.filter(x => normNome(x.nome) === normNome(aba)); if (ex.length) return ex;
+  return ativos.filter(x => normNome(x.nome.split(' ')[0]) === normNome(aba));
+}
+
 async function importar(ev) {
-  const f = ev.target.files[0]; ev.target.value = '';
-  if (!f) return;
+  const arquivos = [...ev.target.files].sort((a, b) => a.name.localeCompare(b.name)); ev.target.value = '';
+  if (!arquivos.length) return;
   if (!window.XLSX) return toast('Aguarde o carregamento e tente de novo.', true);
-  toast('Lendo a planilha…');
-  try {
-    const wb = XLSX.read(await f.arrayBuffer(), { type: 'array', sheetRows: 20000, cellFormula: false, cellStyles: false });
-    const resumo = { porAba: {}, semTecnico: [], novos: 0, jaExistiam: 0 };
-    const itens = [];
-    for (const aba of wb.SheetNames) {
-      if (/painel/i.test(aba)) continue;
-      const linhas = XLSX.utils.sheet_to_json(wb.Sheets[aba], { header: 1, raw: true, defval: '' });
-      if (!linhas.length || !s(linhas[0][0]).toLowerCase().includes('smax')) continue;
-      const u = S.usuarios.find(x => normNome(x.nome) === normNome(aba)) || S.usuarios.find(x => normNome(x.nome.split(' ')[0]) === normNome(aba));
-      if (!u) { resumo.semTecnico.push(aba); continue; }
-      let n = 0;
-      for (const row of linhas.slice(1)) {
-        if (!s(row[0]) && !s(row[1])) continue;
-        const at = montarAtendimento({ smax: row[0], comarca: row[1], inicio: row[2], termino: row[3], ticket_softplan: row[5], status: row[6], encaminhado_para: row[7], home_local: row[8] }, u.id, u.nome);
-        at.comarca = at.comarca ? nomeComarca(at.comarca) : '(não informada)';
-        itens.push({ id: await idImportacao(u.id, at), dados: at }); n++;
+  const lidos = [];
+  for (const [i, f] of arquivos.entries()) {
+    toast(`Lendo arquivo ${i + 1} de ${arquivos.length}: ${f.name}…`);
+    try {
+      const wb = XLSX.read(await f.arrayBuffer(), { type: 'array', sheetRows: 3000, cellFormula: false, cellStyles: false });
+      const r = { nome: f.name, dia: dataDoNome(f.name) || dataDoPainel(wb), abas: [] };
+      for (const aba of wb.SheetNames) {
+        if (/painel/i.test(aba)) continue;
+        const linhas = XLSX.utils.sheet_to_json(wb.Sheets[aba], { header: 1, raw: true, defval: '' });
+        if (!linhas.length || !s(linhas[0][0]).toLowerCase().includes('smax')) continue;
+        const rows = linhas.slice(1).filter(row => s(row[0]) || s(row[1]));
+        if (rows.length) r.abas.push({ aba, rows });
       }
-      resumo.porAba[aba] = n;
+      lidos.push(r);
+    } catch (e) { console.error(e); lidos.push({ nome: f.name, erro: true, abas: [] }); }
+  }
+  previaImportacao(lidos);
+}
+
+function previaImportacao(lidos) {
+  const lembradas = abasLembradas();
+  const nomesAbas = unicos(lidos.flatMap(r => r.abas.map(a => a.aba)));
+  const cands = Object.fromEntries(nomesAbas.map(a => [a, candidatosAba(a)]));
+  const duvida = nomesAbas.filter(a => cands[a].length > 1);
+  const semTec = nomesAbas.filter(a => !cands[a].length);
+  const escolha = Object.fromEntries(nomesAbas.map(a => [a, cands[a].length === 1 ? cands[a][0].id : (cands[a].some(c => c.id === lembradas[a]) ? lembradas[a] : '')]));
+  const fmtD = d => d ? d.split('-').reverse().join('/') : '';
+  const total = () => lidos.reduce((t, r) => t + r.abas.filter(a => escolha[a.aba]).reduce((x, a) => x + a.rows.length, 0), 0);
+  const corpo = () => lidos.map((r, i) => {
+    const pess = r.abas.map(a => `<span class="imp-p${escolha[a.aba] ? '' : ' off'}">${esc(escolha[a.aba] ? nomeDe(escolha[a.aba]).split(' ')[0] : a.aba)} <b>${a.rows.length}</b></span>`).join('');
+    const n = r.abas.filter(a => escolha[a.aba]).reduce((x, a) => x + a.rows.length, 0);
+    return `<tr class="${r.erro || !r.dia ? 'imp-alerta' : ''}">
+      <td>${r.erro ? '<span class="err-txt">não abriu</span>' : r.dia ? `<b>${fmtD(r.dia)}</b><div class="muted sm">${DIAS_SEMANA[new Date(r.dia + 'T12:00').getDay()]}</div>` : `<input type="date" data-dia="${i}" class="imp-dia"><div class="err-txt sm">sem data no nome: escolha o dia</div>`}</td>
+      <td class="mono sm">${esc(r.nome)}</td><td>${pess || '<span class="muted">sem atendimentos</span>'}</td><td class="num"><b>${n}</b></td></tr>`;
+  }).join('');
+  const dias = lidos.filter(r => r.dia).map(r => r.dia).sort();
+  const { ov } = modal('Importar planilha antiga', `<div id="e"></div>
+    <p style="margin-top:0"><b>${lidos.length}</b> arquivo(s)${dias.length ? `, de <b>${fmtD(dias[0])}</b> a <b>${fmtD(dias.at(-1))}</b>` : ''}. Cada atendimento entra <b>no dia do arquivo</b>, com a hora da planilha.</p>
+    ${duvida.map(a => `<div class="imp-duvida">A aba <b>"${esc(a)}"</b> pode ser mais de uma pessoa. Quem é?
+      <select data-aba="${esc(a)}"><option value="">— não importar essa aba —</option>${cands[a].map(c => `<option value="${esc(c.id)}" ${escolha[a] === c.id ? 'selected' : ''}>${esc(c.nome)}</option>`).join('')}</select></div>`).join('')}
+    ${semTec.length ? `<div class="err">Abas sem técnico com esse nome (não serão importadas): ${esc(semTec.join(', '))}.</div>` : ''}
+    <div class="imp-tab"><table class="tbl"><thead><tr><th>Dia</th><th>Arquivo</th><th>Atendimentos por técnico</th><th class="num">Total</th></tr></thead><tbody id="impCorpo">${corpo()}</tbody></table></div>
+    <p class="hint">Já importou algum desses arquivos antes? O que entrou no dia errado vai para a Lixeira e é trocado pelo certo. Nada duplica.</p>`,
+  [{ t: 'Cancelar' }, { t: `Importar ${total()} atendimento(s)`, primary: true, fn: async ov => {
+    $$('.imp-dia', ov).forEach(inp => { if (inp.value) lidos[+inp.dataset.dia].dia = inp.value; });
+    const faltam = lidos.filter(r => !r.erro && !r.dia && r.abas.length);
+    if (faltam.length) { erroBox($('#e', ov), `Escolha o dia de: ${faltam.map(r => r.nome).join(', ')}.`); return false; }
+    if (duvida.some(a => !escolha[a]) && !confirm('Alguma aba ficou como "não importar". Continuar mesmo assim?')) return false;
+    try { localStorage.setItem(CHAVE_ABAS, JSON.stringify({ ...lembradas, ...Object.fromEntries(duvida.filter(a => escolha[a]).map(a => [a, escolha[a]])) })); } catch {}
+    try { await gravarImportacao(lidos, escolha); return true; } catch (e) { console.error(e); erroBox($('#e', ov), e.message); return false; }
+  } }], 'lg');
+  const atualizar = () => { $('#impCorpo', ov).innerHTML = corpo(); $('.modal footer .primary', ov).textContent = `Importar ${total()} atendimento(s)`; };
+  $$('select[data-aba]', ov).forEach(sel => sel.onchange = () => { escolha[sel.dataset.aba] = sel.value; atualizar(); });
+}
+
+async function gravarImportacao(lidos, escolha) {
+  const itens = [], antigos = new Set();
+  for (const r of lidos) {
+    if (!r.dia) continue;
+    for (const { aba, rows } of r.abas) {
+      const uid = escolha[aba]; if (!uid) continue;
+      const nome = nomeDe(uid);
+      for (const row of rows) {
+        const at = montarAtendimento({ smax: row[0], comarca: row[1], inicio: comDia(row[2], r.dia), termino: comDia(row[3], r.dia), ticket_softplan: row[5], status: row[6], encaminhado_para: row[7], home_local: row[8] }, uid, nome);
+        at.comarca = at.comarca ? nomeComarca(at.comarca) : '(não informada)';
+        if (!at.inicio) { at.data_ref = r.dia; at.mes = r.dia.slice(0, 7); }
+        if (at.termino && at.inicio && at.termino < at.inicio) at.termino = '';
+        itens.push({ id: await idImportacao(uid, at), dados: at });
+        antigos.add(await idImportacao(uid, { ...at, inicio: '' })); // como a importação antiga gravava (sem hora, no dia em que importou)
+      }
     }
-    const existentes = await api.idsExistentes(itens.map(i => i.id));
-    const novos = itens.filter(i => !existentes.has(i.id));
-    resumo.jaExistiam = itens.length - novos.length; resumo.novos = novos.length;
-    if (novos.length) { toast(`Gravando ${novos.length} atendimento(s)…`); await api.gravarLote(novos); }
-    const abas = Object.entries(resumo.porAba).map(([k, v]) => `<li>${esc(k)}: ${v} linha(s)</li>`).join('');
-    modal('Importação concluída', `<p><b>${resumo.novos}</b> atendimento(s) importado(s).${resumo.jaExistiam ? ` ${resumo.jaExistiam} já existiam e foram ignorados.` : ''}</p>
-      ${abas ? `<ul>${abas}</ul>` : ''}
-      ${resumo.semTecnico.length ? `<div class="err">Abas sem técnico com esse nome (não importadas): ${esc(resumo.semTecnico.join(', '))}. Quando a pessoa criar a conta com o mesmo nome da aba, importe de novo — o que já entrou não duplica.</div>` : ''}`,
-      [{ t: 'OK', primary: true }], 'sm');
-  } catch (e) { console.error(e); toast(e.message || 'Não consegui ler esse arquivo.', true); }
+  }
+  toast('Conferindo o que já existe…');
+  const ids = [...new Set(itens.map(i => i.id))];
+  const [existentes, errados] = await Promise.all([api.idsExistentes(ids), api.idsExistentes([...antigos])]);
+  const unicosItens = [...new Map(itens.map(i => [i.id, i])).values()];
+  const novos = unicosItens.filter(i => !existentes.has(i.id));
+  if (errados.size) await api.moverParaLixeira([...errados], S.perfil.nome, agoraLocal());
+  for (let i = 0; i < novos.length; i += 400) { toast(`Gravando ${Math.min(i + 400, novos.length)} de ${novos.length}…`); await api.gravarLote(novos.slice(i, i + 400)); }
+  S.cache.docs = null;
+  modal('Importação concluída', `<p><b>${novos.length}</b> atendimento(s) importado(s) nos dias certos.</p>
+    ${unicosItens.length - novos.length ? `<p class="hint">${unicosItens.length - novos.length} já existiam e foram ignorados.</p>` : ''}
+    ${errados.size ? `<p class="hint">${errados.size} atendimento(s) que tinham entrado no dia errado foram para a Lixeira.</p>` : ''}
+    <p class="hint">Dica: em Usuários → Comarcas, use <b>Padronizar atendimentos antigos</b> para acertar os nomes das comarcas (ATIBAIA, Atibaia…).</p>`,
+    [{ t: 'OK', primary: true }], 'sm');
 }
